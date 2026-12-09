@@ -1,92 +1,161 @@
+"""Batch Sudoku solver.
+
+Reads the single *.in file in /input  (first line T, then T lines of 81 chars,
+'1'-'9' or '.' for a blank), writes /output/<same name>.out with T lines of 81
+digits, in input order.
+
+Method: bitmask constraint propagation (naked singles) inside a DFS whose
+branching cell is the most recently constrained two-candidate cell, falling back
+to minimum-remaining-values.  Values are tried high-to-low.
+"""
 import os
+import sys
+
+# ------------------------------------------------------------------ statics
+ROW = [i // 9 for i in range(81)]
+COL = [i % 9 for i in range(81)]
+BOX = [(i // 27) * 3 + (i % 9) // 3 for i in range(81)]
+RCB = list(zip(ROW, COL, BOX))
+
+PEERS = []
+for _i in range(81):
+    _r, _c, _b = ROW[_i], COL[_i], BOX[_i]
+    PEERS.append(tuple(_j for _j in range(81) if _j != _i and (
+        ROW[_j] == _r or COL[_j] == _c or BOX[_j] == _b)))
+
+POP = [bin(m).count("1") for m in range(512)]
+CHARBIT = [0] * 256
+for _d in range(9):
+    CHARBIT[49 + _d] = 1 << _d
+DIGIT = [48] * 512                     # mask -> ASCII byte of the digit
+for _m in range(1, 512):
+    if _m & (_m - 1) == 0:
+        DIGIT[_m] = 48 + _m.bit_length()
 
 FULL = 0x1FF
-POP = [i.bit_count() for i in range(512)]
-BIT = [0] + [1 << (i - 1) for i in range(1, 10)]
-DIG = {1 << i: i + 1 for i in range(9)}
-IDX_R = [i // 9 for i in range(81)]
-IDX_C = [i % 9 for i in range(81)]
-IDX_B = [(i // 27) * 3 + (i % 9) // 3 for i in range(81)]
+FIX = bytes.maketrans(b".", b"0")
 
 
-def solve(p, _R=IDX_R, _C=IDX_C, _B=IDX_B, _P=POP, _F=FULL, _BIT=BIT, _DIG=DIG):
+def parse(line):
+    """bytes(81) -> (cand, stack) or None if the givens already contradict."""
+    cand = [CHARBIT[c] for c in line]
     rows = [0] * 9
     cols = [0] * 9
-    box = [0] * 9
-    grid = [0] * 81
-    for i in range(81):
-        c = p[i]
-        if c != 46:
-            b = _BIT[c - 48]
-            r = _R[i]
-            c9 = _C[i]
-            k = _B[i]
-            if rows[r] & b or cols[c9] & b or box[k] & b:
+    bxs = [0] * 9
+    for i, b in enumerate(cand):
+        if b:
+            r, c, x = RCB[i]
+            if rows[r] & b or cols[c] & b or bxs[x] & b:
                 return None
             rows[r] |= b
-            cols[c9] |= b
-            box[k] |= b
-            grid[i] = c - 48
+            cols[c] |= b
+            bxs[x] |= b
+    stack = []
+    for i, b in enumerate(cand):
+        if not b:
+            r, c, x = RCB[i]
+            m = FULL ^ (rows[r] | cols[c] | bxs[x])
+            if not m:
+                return None
+            cand[i] = m
+            if not m & (m - 1):
+                stack.append(i)
+    return cand, stack
 
-    def bt(_g=grid, _rw=rows, _cl=cols, _bx=box):
-        best = -1
-        bestmask = 0
-        bestcnt = 10
-        for i in range(81):
-            if _g[i] == 0:
-                r = _R[i]
-                c9 = _C[i]
-                k = _B[i]
-                m = _F & ~(_rw[r] | _cl[c9] | _bx[k])
-                n = _P[m]
-                if n == 0:
+
+def propagate(cand, stack, twos, PEERS=PEERS, POP=POP):
+    """Assign every single-candidate cell; collect new two-candidate cells."""
+    while stack:
+        i = stack.pop()
+        b = cand[i]
+        for p in PEERS[i]:
+            cp = cand[p]
+            if cp & b:
+                cp ^= b
+                if not cp:
                     return False
-                if n < bestcnt:
-                    bestcnt = n
-                    best = i
-                    bestmask = m
-                    if n == 1:
-                        break
-        if best < 0:
-            return True
-        r = _R[best]
-        c9 = _C[best]
-        k = _B[best]
-        m = bestmask
-        while m:
-            b = m & -m
-            m ^= b
-            _g[best] = _DIG[b]
-            _rw[r] |= b
-            _cl[c9] |= b
-            _bx[k] |= b
-            if bt():
-                return True
-            _rw[r] ^= b
-            _cl[c9] ^= b
-            _bx[k] ^= b
-            _g[best] = 0
-        return False
+                cand[p] = cp
+                if not cp & (cp - 1):
+                    stack.append(p)
+                elif POP[cp] == 2:
+                    twos.append(p)
+    return True
 
-    if not bt():
+
+def search(cand, twos, PEERS=PEERS, POP=POP, propagate=propagate):
+    """Depth-first search; the caller's `cand` receives the solution."""
+    bi = -1
+    bm = 0
+    for i in reversed(twos):            # most recently constrained first
+        m = cand[i]
+        if POP[m] == 2:
+            bi = i
+            bm = m
+            break
+    if bi < 0:                          # otherwise minimum remaining values
+        best = 10
+        for i in range(81):
+            m = cand[i]
+            n = POP[m]
+            if 1 < n < best:
+                if n == 2:
+                    bi = i
+                    bm = m
+                    break
+                best = n
+                bi = i
+                bm = m
+        if bi < 0:                      # every cell solved
+            return True
+    while bm:                           # try candidates high digit first
+        b = 1 << (bm.bit_length() - 1)
+        bm -= b
+        c2 = cand.copy()
+        c2[bi] = b
+        t2 = []
+        if propagate(c2, [bi], t2) and search(c2, t2):
+            cand[:] = c2
+            return True
+    return False
+
+
+def solve(line):
+    st = parse(line)
+    if st is None:
         return None
-    out = bytearray(81)
-    for i in range(81):
-        out[i] = 48 + grid[i]
-    return bytes(out)
+    cand, stack = st
+    if not propagate(cand, stack, []):
+        return None
+    if not search(cand, []):
+        return None
+    return bytes([DIGIT[m] for m in cand])
 
 
 def main():
-    name = next(f for f in os.listdir("/input") if f.endswith(".in"))
-    with open("/input/" + name, "rb") as fh:
-        data = fh.read().split()
-    t = int(data[0])
-    out = bytearray()
-    for i in range(1, t + 1):
-        out += solve(data[i]) + b"\n"
-    with open("/output/" + name[:-3] + ".out", "wb") as fh:
-        fh.write(out)
+    in_dir = sys.argv[1] if len(sys.argv) > 1 else "/input"
+    out_dir = sys.argv[2] if len(sys.argv) > 2 else "/output"
+    name = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))[0]
+    with open(os.path.join(in_dir, name), "rb") as f:
+        data = f.read()
+    if data[:3] == b"\xef\xbb\xbf":          # tolerate a UTF-8 BOM
+        data = data[3:]
+    toks = data.split()
+    t = int(toks[0])
+    cache = {}
+    out = []
+    ap = out.append
+    for k in range(1, t + 1):
+        p = toks[k]
+        s = cache.get(p)
+        if s is None:
+            s = solve(p)
+            if s is None:                       # only for a contradictory input
+                s = p.translate(FIX)
+            cache[p] = s
+        ap(s)
+    with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as f:
+        f.write(b"\n".join(out))
+        f.write(b"\n")
 
 
-if __name__ == "__main__":
-    main()
+main()
